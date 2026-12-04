@@ -81,43 +81,36 @@ async function* stdinLines(): AsyncGenerator<string> {
 
 /**
  * Momentum over `lb` candles in basis points, tested without any division so
- * the comparison is exact: close is at least THR_BPS below the lookback close
- * exactly when close * 10000 <= old * (10000 - THR_BPS), and at least
- * THR_BPS above it exactly when close * 10000 >= old * (10000 + THR_BPS).
+ * the comparison is exact: the close has moved at least `bps` below the
+ * lookback close exactly when close * 10000 <= old * (10000 - bps), and at
+ * least `bps` above it exactly when close * 10000 >= old * (10000 + bps).
  * BigInt division truncates toward zero on negatives, so the cross-multiplied
- * form is used instead of computing the ratio.
+ * form is used instead of computing the ratio. One helper serves both
+ * directions so the exit and the re-entry tests cannot drift apart.
  */
-function downAtLeast(lb: number, closes: bigint[]): boolean {
+function movedAtLeast(lb: number, closes: bigint[], bps: number, down: boolean): boolean {
   const n = closes.length;
   if (n <= lb) return false;
   const c = closes[n - 1]!;
   const old = closes[n - 1 - lb]!;
-  return c * 10000n <= old * BigInt(10000 - THR_BPS);
-}
-
-function upAtLeast(lb: number, closes: bigint[]): boolean {
-  const n = closes.length;
-  if (n <= lb) return false;
-  const c = closes[n - 1]!;
-  const old = closes[n - 1 - lb]!;
-  return c * 10000n >= old * BigInt(10000 + THR_BPS);
+  return down ? c * 10000n <= old * BigInt(10000 - bps) : c * 10000n >= old * BigInt(10000 + bps);
 }
 
 /**
  * The decision for one candle line. A line it cannot read (never sent by the
- * replay: not JSON, a price that is not a U64 decimal of at most 20 digits) is
- * answered hold, so it stays in lockstep whatever comes.
+ * replay: not JSON, or any price that is not a U64 decimal of at most 20
+ * digits) is answered hold, so it stays in lockstep whatever comes.
  */
 function decide(line: string): object {
-  let c: { asset?: unknown; t?: unknown; open?: unknown; close?: unknown };
+  let c: { asset?: unknown; t?: unknown; open?: unknown; high?: unknown; low?: unknown; close?: unknown };
   try {
     c = JSON.parse(line);
   } catch {
     return HOLD;
   }
   if (c === null || typeof c !== 'object') return HOLD;
-  const { asset, t, open, close } = c;
-  if (typeof asset !== 'string' || !Number.isSafeInteger(t) || typeof open !== 'string' || typeof close !== 'string' || !/^[0-9]{1,20}$/.test(open) || !/^[0-9]{1,20}$/.test(close)) return HOLD;
+  const { asset, t, open, high, low, close } = c;
+  if (typeof asset !== 'string' || !Number.isSafeInteger(t) || typeof open !== 'string' || typeof high !== 'string' || typeof low !== 'string' || typeof close !== 'string' || !/^[0-9]{1,20}$/.test(open) || !/^[0-9]{1,20}$/.test(high) || !/^[0-9]{1,20}$/.test(low) || !/^[0-9]{1,20}$/.test(close)) return HOLD;
   let v = views.get(asset);
   if (v === undefined) views.set(asset, (v = { closes: [], held: false, pending: null }));
   // The order decided on this asset's previous line filled at this candle's open only when this is the very next step.
@@ -131,14 +124,14 @@ function decide(line: string): object {
     return { action: 'buy', pct: BUY_PCT };
   }
   // Exit on a confirmed break: down 2% or more over 12 h or over 24 h.
-  if (v.held && (downAtLeast(LB_FAST, v.closes) || downAtLeast(LB_SLOW, v.closes))) {
+  if (v.held && (movedAtLeast(LB_FAST, v.closes, THR_BPS, true) || movedAtLeast(LB_SLOW, v.closes, THR_BPS, true))) {
     v.pending = { side: 'sell', t: t as number };
     return { action: 'sell', pct: SELL_PCT };
   }
   // Re-enter only when every available momentum is back at +2% or better.
   if (!v.held && n > 1) {
     const lbs = [LB_FAST, LB_SLOW].filter((lb) => n > lb);
-    if (lbs.length > 0 && lbs.every((lb) => upAtLeast(lb, v.closes))) {
+    if (lbs.length > 0 && lbs.every((lb) => movedAtLeast(lb, v.closes, THR_BPS, false))) {
       v.pending = { side: 'buy', t: t as number };
       return { action: 'buy', pct: BUY_PCT };
     }
